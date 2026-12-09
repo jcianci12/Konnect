@@ -301,7 +301,7 @@ impl SchematicCommand {
                 .and_then(|unit| unit.parse::<u32>().ok())
                 .unwrap_or(1);
             let replacement =
-                insert_symbol_instance_path(item.source, project_name, path, reference, unit)?;
+                patch_symbol_instance_path(item.source, project_name, path, reference, unit)?;
             changes.push(ItemChange {
                 id,
                 before: Some(item.source.to_owned()),
@@ -946,6 +946,88 @@ fn symbol_property<'a>(node: &'a SexpNode, name: &str) -> Option<&'a str> {
         .and_then(SexpNode::as_str)
 }
 
+/// Give a placed symbol the requested project/hierarchy path, replacing an
+/// existing single path for that project instead of adding a second one.
+///
+/// A schematic that was previously its own project root already carries
+/// `(instances (project "P" (path "/old-root" ...)))` for every symbol. Linking
+/// it as a child used to *insert* the new path beside the old one, so the
+/// symbol ended up recording two paths for the same project and every later
+/// edit was refused as stale instance metadata. Replacing the single existing
+/// path keeps the invariant "exactly one path per project" intact; multi-path
+/// (multi-instance) symbols keep the additive behaviour.
+fn patch_symbol_instance_path(
+    symbol: &str,
+    project_name: &str,
+    path: &str,
+    reference: &str,
+    unit: u32,
+) -> Result<String, SexpError> {
+    if let Some(replaced) =
+        replace_symbol_instance_path(symbol, project_name, path, reference, unit)?
+    {
+        return Ok(replaced);
+    }
+    insert_symbol_instance_path(symbol, project_name, path, reference, unit)
+}
+
+fn replace_symbol_instance_path(
+    symbol: &str,
+    project_name: &str,
+    path: &str,
+    reference: &str,
+    unit: u32,
+) -> Result<Option<String>, SexpError> {
+    let direct = find_direct_child_blocks(symbol, "symbol");
+    let Some((instances_start, instances_end)) = direct.iter().find_map(|(start, end)| {
+        parse_sexp(&symbol[*start..*end])
+            .ok()
+            .filter(|node| node.head() == Some("instances"))
+            .map(|_| (*start, *end))
+    }) else {
+        return Ok(None);
+    };
+    let instances_source = &symbol[instances_start..instances_end];
+    let Some((project_start, project_end)) =
+        find_direct_child_blocks(instances_source, "instances")
+            .into_iter()
+            .find(|(start, end)| {
+                parse_sexp(&instances_source[*start..*end]).is_ok_and(|node| {
+                    node.head() == Some("project")
+                        && node.get(1).and_then(SexpNode::as_str) == Some(project_name)
+                })
+            })
+    else {
+        return Ok(None);
+    };
+    let project_source = &instances_source[project_start..project_end];
+    let paths = find_direct_child_blocks(project_source, "project");
+    if paths.len() != 1 {
+        return Ok(None);
+    }
+    let (path_start, path_end) = paths[0];
+    let existing = parse_sexp(&project_source[path_start..path_end])?;
+    if existing.get(1).and_then(SexpNode::as_str) == Some(path) {
+        return Ok(None);
+    }
+    let indent = line_indent(project_source, path_start);
+    let unit_indent = indentation_unit(&indent);
+    let field_indent = format!("{indent}{unit_indent}");
+    let replacement = format!(
+        "(path \"{}\"\n{field_indent}(reference \"{}\")\n{field_indent}(unit {unit})\n{indent})",
+        escape_quoted(path),
+        escape_quoted(reference)
+    );
+    let base = instances_start + project_start + path_start;
+    Ok(Some(apply_edits(
+        symbol.to_owned(),
+        vec![
+            SexpEdit::delete(base, instances_start + project_start + path_end),
+            SexpEdit::insert(base, replacement),
+        ],
+    )))
+}
+
 fn insert_symbol_instance_path(
     symbol: &str,
     project_name: &str,
@@ -1449,6 +1531,94 @@ mod tests {
         )
         .expect("idempotence check succeeds")
         .is_none());
+    }
+
+    #[test]
+    fn symbol_instance_patch_replaces_existing_single_path_for_same_project() {
+        let source = r#"(kicad_sch
+	(symbol
+		(lib_id "Device:R")
+		(at 10 20 0)
+		(unit 1)
+		(property "Reference" "R1" (at 10 20 0))
+		(uuid "symbol-a")
+		(instances
+			(project "demo"
+				(path "/old-root"
+					(reference "R1")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(sheet_instances (path "/" (page "1")))
+)"#;
+        let command = SchematicCommand::ensure_symbol_instance_path(
+            source,
+            "demo",
+            "/root/sheet",
+            "Link child symbols",
+        )
+        .expect("patch prepares")
+        .expect("symbol needs patching");
+
+        let path = Path::new("child.kicad_sch");
+        let (patched, _) = prepare_command(path, source, &command).expect("patch applies");
+        parse_sexp(&patched).expect("patched schematic parses");
+        assert_eq!(patched.matches("(project \"demo\"").count(), 1);
+        assert_eq!(patched.matches("(path \"/root/sheet\"").count(), 1);
+        assert!(
+            !patched.contains("/old-root"),
+            "the stale root path must be replaced, not kept beside the new one"
+        );
+        assert!(patched.contains("(reference \"R1\")"));
+        assert!(SchematicCommand::ensure_symbol_instance_path(
+            &patched,
+            "demo",
+            "/root/sheet",
+            "Link child symbols",
+        )
+        .expect("idempotence check succeeds")
+        .is_none());
+    }
+
+    #[test]
+    fn symbol_instance_patch_keeps_multi_instance_paths() {
+        let source = r#"(kicad_sch
+	(symbol
+		(lib_id "Device:R")
+		(at 10 20 0)
+		(unit 1)
+		(property "Reference" "R1" (at 10 20 0))
+		(uuid "symbol-a")
+		(instances
+			(project "demo"
+				(path "/root/first"
+					(reference "R1")
+					(unit 1)
+				)
+				(path "/root/second"
+					(reference "R2")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(sheet_instances (path "/" (page "1")))
+)"#;
+        let command = SchematicCommand::ensure_symbol_instance_path(
+            source,
+            "demo",
+            "/root/third",
+            "Link child symbols",
+        )
+        .expect("patch prepares")
+        .expect("symbol needs patching");
+        let path = Path::new("child.kicad_sch");
+        let (patched, _) = prepare_command(path, source, &command).expect("patch applies");
+        assert_eq!(patched.matches("(path \"/root/first\"").count(), 1);
+        assert_eq!(patched.matches("(path \"/root/second\"").count(), 1);
+        assert_eq!(patched.matches("(path \"/root/third\"").count(), 1);
     }
 
     #[test]
